@@ -16,7 +16,7 @@ struct MenuBarView: View {
                     monitor.requestInputMonitoringPermission()
                 }
             }
-            if !monitor.hasPostEventAccess {
+            if monitor.needsPostEventAccess && !monitor.hasPostEventAccess {
                 Text("Accessibility permission needed for reliable switching")
                     .font(.caption)
                     .foregroundColor(.orange)

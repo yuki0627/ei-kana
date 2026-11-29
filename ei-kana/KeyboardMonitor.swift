@@ -335,15 +335,17 @@ class KeyboardMonitor: ObservableObject {
         for identifier in [targetID] + fallbackIDs {
             if let (_, source) = selectableSources.first(where: { $0.0 == identifier }) {
                 let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
-                if inputSourceString(current, kTISPropertyInputSourceID) == identifier { return }
                 // Within one IME (e.g. Google Alphanumeric <-> Hiragana), send the JIS Eisu/Kana key
                 // instead of TISSelectInputSource. The key reaches the focused app like the Globe key,
                 // so Electron apps such as Slack switch reliably.
+                // Send it even when the system already reports the target: the menu can show Hiragana
+                // while the focused app is still typing letters, and the key resyncs that app.
                 let sameIME = inputSourceString(current, kTISPropertyBundleID) != nil
                     && inputSourceString(current, kTISPropertyBundleID) == inputSourceString(source, kTISPropertyBundleID)
                 if sameIME, let keyCode = jisModeKeyCode(for: identifier), postKey(keyCode) {
                     return
                 }
+                if inputSourceString(current, kTISPropertyInputSourceID) == identifier { return }
                 // Apply the workaround even within one IME (e.g. Google Alphanumeric -> Hiragana):
                 // Electron apps such as Slack miss that mode change too.
                 if TISSelectInputSource(source) == noErr && isCJKV(identifier) {
@@ -352,6 +354,20 @@ class KeyboardMonitor: ObservableObject {
                 return
             }
         }
+    }
+
+    // True when both chosen input sources are modes of one IME that the Eisu/Kana keys can switch,
+    // so only those users are asked for Accessibility.
+    var needsPostEventAccess: Bool {
+        guard jisModeKeyCode(for: englishInputSourceID) != nil,
+              jisModeKeyCode(for: japaneseInputSourceID) != nil else { return false }
+        return imeFamily(englishInputSourceID) == imeFamily(japaneseInputSourceID)
+    }
+
+    private func imeFamily(_ sourceID: String) -> String {
+        if sourceID.hasPrefix("com.google.inputmethod.Japanese") { return "google" }
+        if sourceID.hasPrefix("com.apple.inputmethod.Kotoeri") { return "kotoeri" }
+        return sourceID
     }
 
     // JIS 英数 (kVK_JIS_Eisu) for alphanumeric modes, かな (kVK_JIS_Kana) for Hiragana modes.
