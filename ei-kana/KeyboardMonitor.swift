@@ -79,6 +79,8 @@ class KeyboardMonitor: ObservableObject {
 
     @Published private(set) var hasInputMonitoringAccess = false
     @Published private(set) var monitoringStatus = "Starting keyboard monitor…"
+    // Sending the JIS Eisu/Kana keys needs Accessibility (event posting).
+    @Published private(set) var hasPostEventAccess = false
 
     private var hidManager: IOHIDManager?
     private var permissionTimer: Timer?
@@ -145,7 +147,15 @@ class KeyboardMonitor: ObservableObject {
         refreshInputMonitoring()
     }
 
+    func requestPostEventPermission() {
+        if !CGPreflightPostEventAccess() {
+            _ = CGRequestPostEventAccess()
+        }
+        refreshInputMonitoring()
+    }
+
     private func refreshInputMonitoring() {
+        hasPostEventAccess = CGPreflightPostEventAccess()
         hasInputMonitoringAccess = CGPreflightListenEventAccess()
         guard hasInputMonitoringAccess else {
             stopHIDManager()
@@ -326,6 +336,14 @@ class KeyboardMonitor: ObservableObject {
             if let (_, source) = selectableSources.first(where: { $0.0 == identifier }) {
                 let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
                 if inputSourceString(current, kTISPropertyInputSourceID) == identifier { return }
+                // Within one IME (e.g. Google Alphanumeric <-> Hiragana), send the JIS Eisu/Kana key
+                // instead of TISSelectInputSource. The key reaches the focused app like the Globe key,
+                // so Electron apps such as Slack switch reliably.
+                let sameIME = inputSourceString(current, kTISPropertyBundleID) != nil
+                    && inputSourceString(current, kTISPropertyBundleID) == inputSourceString(source, kTISPropertyBundleID)
+                if sameIME, let keyCode = jisModeKeyCode(for: identifier), postKey(keyCode) {
+                    return
+                }
                 // Apply the workaround even within one IME (e.g. Google Alphanumeric -> Hiragana):
                 // Electron apps such as Slack miss that mode change too.
                 if TISSelectInputSource(source) == noErr && isCJKV(identifier) {
@@ -334,6 +352,36 @@ class KeyboardMonitor: ObservableObject {
                 return
             }
         }
+    }
+
+    // JIS 英数 (kVK_JIS_Eisu) for alphanumeric modes, かな (kVK_JIS_Kana) for Hiragana modes.
+    private func jisModeKeyCode(for sourceID: String) -> CGKeyCode? {
+        let hiraganaIDs: Set<String> = [
+            "com.google.inputmethod.Japanese",
+            "com.google.inputmethod.Japanese.base",
+            "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese",
+            "com.apple.inputmethod.Kotoeri.KanaTyping.Japanese"
+        ]
+        let alphanumericIDs: Set<String> = [
+            "com.google.inputmethod.Japanese.Roman",
+            "com.apple.inputmethod.Kotoeri.RomajiTyping.Roman",
+            "com.apple.inputmethod.Kotoeri.KanaTyping.Roman"
+        ]
+        if hiraganaIDs.contains(sourceID) { return CGKeyCode(kVK_JIS_Kana) }
+        if alphanumericIDs.contains(sourceID) { return CGKeyCode(kVK_JIS_Eisu) }
+        return nil
+    }
+
+    private func postKey(_ keyCode: CGKeyCode) -> Bool {
+        guard CGPreflightPostEventAccess(),
+              let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            return false
+        }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
     private func inputSourceString(_ source: TISInputSource, _ property: CFString) -> String? {
