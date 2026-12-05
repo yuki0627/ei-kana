@@ -16,6 +16,14 @@ struct MenuBarView: View {
                     monitor.requestInputMonitoringPermission()
                 }
             }
+            if monitor.needsPostEventAccess && !monitor.hasPostEventAccess {
+                Text("Accessibility permission needed for reliable switching")
+                    .font(.caption)
+                    .foregroundColor(.orange)
+                Button("Allow Accessibility…") {
+                    monitor.requestPostEventPermission()
+                }
+            }
 
             HStack {
                 Text("Enabled")

@@ -79,6 +79,8 @@ class KeyboardMonitor: ObservableObject {
 
     @Published private(set) var hasInputMonitoringAccess = false
     @Published private(set) var monitoringStatus = "Starting keyboard monitor…"
+    // Sending the JIS Eisu/Kana keys needs Accessibility (event posting).
+    @Published private(set) var hasPostEventAccess = false
 
     private var hidManager: IOHIDManager?
     private var permissionTimer: Timer?
@@ -145,7 +147,15 @@ class KeyboardMonitor: ObservableObject {
         refreshInputMonitoring()
     }
 
+    func requestPostEventPermission() {
+        if !CGPreflightPostEventAccess() {
+            _ = CGRequestPostEventAccess()
+        }
+        refreshInputMonitoring()
+    }
+
     private func refreshInputMonitoring() {
+        hasPostEventAccess = CGPreflightPostEventAccess()
         hasInputMonitoringAccess = CGPreflightListenEventAccess()
         guard hasInputMonitoringAccess else {
             stopHIDManager()
@@ -325,16 +335,115 @@ class KeyboardMonitor: ObservableObject {
         for identifier in [targetID] + fallbackIDs {
             if let (_, source) = selectableSources.first(where: { $0.0 == identifier }) {
                 let current = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+                // Within one IME (e.g. Google Alphanumeric <-> Hiragana), send the JIS Eisu/Kana key
+                // instead of TISSelectInputSource. The key reaches the focused app like the Globe key,
+                // so Electron apps such as Slack switch reliably.
+                // Send it even when the system already reports the target: the menu can show Hiragana
+                // while the focused app is still typing letters, and the key resyncs that app.
+                let currentID = inputSourceString(current, kTISPropertyInputSourceID) ?? ""
+                if let keyCode = modeKeyCode(from: currentID, to: identifier, selectableIDs: selectableSources.map { $0.0 }),
+                   postKey(keyCode) {
+                    // The key normally lands on the target. If it does not (e.g. 英数 picked another
+                    // layout), fall back to TISSelectInputSource.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                        guard let self = self else { return }
+                        let now = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
+                        if self.inputSourceString(now, kTISPropertyInputSourceID) != identifier,
+                           TISSelectInputSource(source) == noErr, self.isCJKV(identifier) {
+                            self.showTemporaryInputWindow()
+                        }
+                    }
+                    return
+                }
                 if inputSourceString(current, kTISPropertyInputSourceID) == identifier { return }
-                let currentProvider = inputSourceString(current, kTISPropertyBundleID)
-                let targetProvider = inputSourceString(source, kTISPropertyBundleID)
-                let sameIME = currentProvider != nil && currentProvider == targetProvider
-                if TISSelectInputSource(source) == noErr && isCJKV(identifier) && !sameIME {
+                // Apply the workaround even within one IME (e.g. Google Alphanumeric -> Hiragana):
+                // Electron apps such as Slack miss that mode change too.
+                if TISSelectInputSource(source) == noErr && isCJKV(identifier) {
                     showTemporaryInputWindow()
                 }
                 return
             }
         }
+    }
+
+    // True when the Eisu/Kana keys can switch between the two chosen input sources,
+    // so only those users are asked for Accessibility.
+    var needsPostEventAccess: Bool {
+        let ids = selectableInputSourceIDs()
+        return modeKeyCode(from: japaneseInputSourceID, to: englishInputSourceID, selectableIDs: ids) != nil
+            && modeKeyCode(from: englishInputSourceID, to: japaneseInputSourceID, selectableIDs: ids) != nil
+    }
+
+    // The JIS key that moves from `currentID` to `targetID`, or nil when no key does that reliably.
+    // Also returned when already on the target, because the key resyncs an app that missed a change.
+    private func modeKeyCode(from currentID: String, to targetID: String, selectableIDs: [String]) -> CGKeyCode? {
+        // Modes of one IME (Google Alphanumeric <-> Hiragana, Kotoeri Roman <-> Hiragana).
+        if imeFamily(currentID) == imeFamily(targetID), let keyCode = jisModeKeyCode(for: targetID) {
+            return keyCode
+        }
+        // A plain layout (ABC) <-> Kotoeri Hiragana. かな turns Kotoeri on from any layout.
+        // 英数 leaves Kotoeri for the plain layout only when Kotoeri has no Roman mode turned on
+        // (with one, 英数 stays in Kotoeri) and exactly one plain layout is on.
+        let isLayout: (String) -> Bool = { $0.hasPrefix("com.apple.keylayout.") }
+        let isKotoeri: (String) -> Bool = { self.imeFamily($0) == "kotoeri" }
+        if isKotoeri(targetID), jisModeKeyCode(for: targetID) == CGKeyCode(kVK_JIS_Kana),
+           isLayout(currentID) {
+            return CGKeyCode(kVK_JIS_Kana)
+        }
+        if isLayout(targetID), isKotoeri(currentID) || currentID == targetID {
+            let kotoeriRomanOn = selectableIDs.contains { isKotoeri($0) && jisModeKeyCode(for: $0) == CGKeyCode(kVK_JIS_Eisu) }
+            let layoutCount = selectableIDs.filter(isLayout).count
+            if !kotoeriRomanOn && layoutCount == 1 { return CGKeyCode(kVK_JIS_Eisu) }
+        }
+        return nil
+    }
+
+    private func selectableInputSourceIDs() -> [String] {
+        let conditions = [kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource] as CFDictionary
+        guard let sources = TISCreateInputSourceList(conditions, false)?.takeRetainedValue() as? [TISInputSource] else {
+            return []
+        }
+        return sources.compactMap { source in
+            guard let selectable = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsSelectCapable),
+                  Unmanaged<CFBoolean>.fromOpaque(selectable).takeUnretainedValue() == kCFBooleanTrue else { return nil }
+            return inputSourceString(source, kTISPropertyInputSourceID)
+        }
+    }
+
+    private func imeFamily(_ sourceID: String) -> String {
+        if sourceID.hasPrefix("com.google.inputmethod.Japanese") { return "google" }
+        if sourceID.hasPrefix("com.apple.inputmethod.Kotoeri") { return "kotoeri" }
+        return sourceID
+    }
+
+    // JIS 英数 (kVK_JIS_Eisu) for alphanumeric modes, かな (kVK_JIS_Kana) for Hiragana modes.
+    private func jisModeKeyCode(for sourceID: String) -> CGKeyCode? {
+        let hiraganaIDs: Set<String> = [
+            "com.google.inputmethod.Japanese",
+            "com.google.inputmethod.Japanese.base",
+            "com.apple.inputmethod.Kotoeri.RomajiTyping.Japanese",
+            "com.apple.inputmethod.Kotoeri.KanaTyping.Japanese"
+        ]
+        let alphanumericIDs: Set<String> = [
+            "com.google.inputmethod.Japanese.Roman",
+            "com.apple.inputmethod.Kotoeri.RomajiTyping.Roman",
+            "com.apple.inputmethod.Kotoeri.KanaTyping.Roman"
+        ]
+        if hiraganaIDs.contains(sourceID) { return CGKeyCode(kVK_JIS_Kana) }
+        if alphanumericIDs.contains(sourceID) { return CGKeyCode(kVK_JIS_Eisu) }
+        return nil
+    }
+
+    private func postKey(_ keyCode: CGKeyCode) -> Bool {
+        guard CGPreflightPostEventAccess(),
+              let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
+            return false
+        }
+        down.post(tap: .cghidEventTap)
+        up.post(tap: .cghidEventTap)
+        return true
     }
 
     private func inputSourceString(_ source: TISInputSource, _ property: CFString) -> String? {
