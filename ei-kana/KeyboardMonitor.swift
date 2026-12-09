@@ -441,6 +441,10 @@ class KeyboardMonitor: ObservableObject {
               let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return false
         }
+        // The tap fires right as Command is released, so the HID source can still report the
+        // Command flag. Kotoeri ignores ⌘+英数/かな, so send the keys with no modifiers.
+        down.flags = []
+        up.flags = []
         down.post(tap: .cghidEventTap)
         up.post(tap: .cghidEventTap)
         return true
