@@ -64,6 +64,13 @@ struct CommandTapTests {
         _ = state.update(internalLetter, pressed: false, eligible: false)
         _ = state.update(right, pressed: true, eligible: true)
         check(state.update(right, pressed: false, eligible: true) == right.usage, "recovers after chord/startup state")
+        var shortcut = CommandTapTracker()
+        _ = shortcut.update(left, pressed: true, eligible: true)
+        _ = shortcut.update(letter, pressed: true, eligible: true)
+        _ = shortcut.update(letter, pressed: false, eligible: true)
+        check(shortcut.update(left, pressed: false, eligible: true) == nil, "shortcut does not switch")
+        check(shortcut.completedDrop?.reason == .chord, "shortcut is recorded as chord, not heldNotEmpty")
+
         var missedRelease = CommandTapTracker()
         _ = missedRelease.update(letter, pressed: true, eligible: true)
         _ = missedRelease.update(left, pressed: true, eligible: true)

@@ -15,7 +15,8 @@ struct CommandTapTracker {
     }
 
     enum DropReason: String {
-        case heldNotEmpty, otherModifier, mouseButton, notTargetDevice, disabled
+        // chord: another key pressed during the tap (a normal shortcut such as ⌘C).
+        case heldNotEmpty, chord, otherModifier, mouseButton, notTargetDevice, disabled
     }
 
     struct Drop {
@@ -83,7 +84,7 @@ struct CommandTapTracker {
         if key.page == 0x07 && (0xe0...0xe7).contains(key.usage) && !key.isCommand {
             return Drop(reason: .otherModifier)
         }
-        return Drop(reason: .heldNotEmpty, heldCount: held.count)
+        return Drop(reason: .chord)
     }
 
     mutating func seedHeld(_ key: Key) {
@@ -370,10 +371,19 @@ class KeyboardMonitor: ObservableObject {
         if key.isCommand {
             if pressed && tapTracker.heldCount > 0 {
                 // Preserve a duplicate Command press even if its current value cannot be read.
+                var unreadable = 0
                 let pruned = tapTracker.pruneHeld { [self] held in
-                    held == key || isPhysicallyHeld(held)
+                    if held == key { return true }
+                    switch physicalState(held) {
+                    case .down: return true
+                    case .up: return false
+                    case .unknown:
+                        unreadable += 1
+                        return true
+                    }
                 }
                 if pruned > 0 { logger.notice("Pruned stale held keys, count \(pruned, privacy: .public)") }
+                if unreadable > 0 { logger.notice("Kept unreadable held keys, count \(unreadable, privacy: .public)") }
             }
             blockedBy = commandBlockReason(for: identifier)
         }
@@ -406,26 +416,33 @@ class KeyboardMonitor: ObservableObject {
         return nil
     }
 
-    private func isPhysicallyHeld(_ key: CommandTapTracker.Key) -> Bool {
-        guard let device = devicesByID[key.device] else { return false }
+    private enum PhysicalState { case down, up, unknown }
+
+    // Only a key that reads as released (or whose device is gone) counts as stale.
+    // When the state cannot be read, keep the key: a wrong prune could fire a tap mid-chord.
+    private func physicalState(_ key: CommandTapTracker.Key) -> PhysicalState {
+        guard let device = devicesByID[key.device] else { return .up }
         let match = [kIOHIDElementUsagePageKey: key.page, kIOHIDElementUsageKey: key.usage]
-        guard let elements = IOHIDDeviceCopyMatchingElements(device, match as CFDictionary, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement] else {
-            return false
-        }
-        for element in elements where (1...4).contains(IOHIDElementGetType(element).rawValue) {
-            let held = withUnsafeTemporaryAllocation(of: Unmanaged<IOHIDValue>.self, capacity: 1) { buffer in
+        let elements = (IOHIDDeviceCopyMatchingElements(device, match as CFDictionary, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement] ?? [])
+            .filter { (1...4).contains(IOHIDElementGetType($0).rawValue) }
+        var state: PhysicalState = .unknown
+        for element in elements {
+            let read: PhysicalState = withUnsafeTemporaryAllocation(of: Unmanaged<IOHIDValue>.self, capacity: 1) { buffer in
                 guard let pointer = buffer.baseAddress,
-                      IOHIDDeviceGetValue(device, element, pointer) == kIOReturnSuccess else { return true }
+                      IOHIDDeviceGetValue(device, element, pointer) == kIOReturnSuccess else { return .unknown }
                 let value = pointer.pointee.takeUnretainedValue()
-                guard IOHIDValueGetLength(value) <= MemoryLayout<CFIndex>.size else { return true }
-                return IOHIDValueGetIntegerValue(value) != 0
+                guard IOHIDValueGetLength(value) <= MemoryLayout<CFIndex>.size else { return .unknown }
+                return IOHIDValueGetIntegerValue(value) != 0 ? .down : .up
             }
-            if held { return true }
+            if read == .down { return .down }
+            if read == .up { state = .up }
         }
-        return false
+        return state
     }
 
     private func recordDrop(_ drop: CommandTapTracker.Drop) {
+        // Normal shortcuts are expected; keep them out of the log and the menu.
+        guard drop.reason != .chord else { return }
         lastDrop = drop
         if drop.reason == .heldNotEmpty {
             logger.notice("Dropped Command tap: heldNotEmpty (\(drop.heldCount, privacy: .public))")
