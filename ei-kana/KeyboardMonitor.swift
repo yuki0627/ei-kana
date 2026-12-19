@@ -1,6 +1,7 @@
 import Cocoa
 import Carbon
 import IOKit.hid
+import os
 
 // This local build observes keys without intercepting or recording typed input.
 // Any physical keyboard may initiate a Command tap, regardless of model or connection.
@@ -13,40 +14,97 @@ struct CommandTapTracker {
         var isCommand: Bool { page == 0x07 && (usage == 0xe3 || usage == 0xe7) }
     }
 
+    enum DropReason: String {
+        case heldNotEmpty, otherModifier, mouseButton, notTargetDevice, disabled
+    }
+
+    struct Drop {
+        let reason: DropReason
+        var heldCount = 0
+    }
+
     private var held: Set<Key> = []
     private var candidate: Key?
+    private var pendingDrops: [Key: Drop] = [:]
+    private(set) var completedDrop: Drop?
+
+    var heldCount: Int { held.count }
+
+    mutating func pruneHeld(keeping isStillHeld: (Key) -> Bool) -> Int {
+        let previous = held
+        held = previous.filter(isStillHeld)
+        for key in previous.subtracting(held) {
+            pendingDrops.removeValue(forKey: key)
+            if candidate == key { candidate = nil }
+        }
+        return previous.count - held.count
+    }
 
     mutating func update(_ key: Key, pressed: Bool, eligible: Bool) -> UInt32? {
+        update(key, pressed: pressed, blockedBy: eligible ? nil : .disabled)
+    }
+
+    mutating func update(_ key: Key, pressed: Bool, blockedBy: DropReason?) -> UInt32? {
+        completedDrop = nil
         if pressed {
             guard !held.contains(key) else { return nil } // Ignore duplicate / repeat reports.
-            candidate = eligible && key.isCommand && held.isEmpty ? key : nil
+            cancel(with: chordDrop(for: key))
+            if key.isCommand {
+                if let reason = blockedBy {
+                    pendingDrops[key] = Drop(reason: reason)
+                } else if held.isEmpty {
+                    candidate = key
+                } else {
+                    pendingDrops[key] = Drop(reason: .heldNotEmpty, heldCount: held.count)
+                }
+            }
             held.insert(key)
         } else {
             guard held.remove(key) != nil else {
-                candidate = nil // A release without an observed press cannot be a tap.
+                cancel() // A release without an observed press cannot be a tap.
                 return nil
             }
-            let completed = candidate == key && held.isEmpty ? key.usage : nil
-            candidate = nil
-            return completed
+            completedDrop = pendingDrops.removeValue(forKey: key)
+            if candidate == key {
+                candidate = nil
+                if let reason = blockedBy {
+                    completedDrop = Drop(reason: reason)
+                } else if held.isEmpty {
+                    return key.usage
+                }
+            } else {
+                cancel(with: chordDrop(for: key))
+            }
         }
         return nil
     }
 
+    private func chordDrop(for key: Key) -> Drop {
+        if key.page == 0x07 && (0xe0...0xe7).contains(key.usage) && !key.isCommand {
+            return Drop(reason: .otherModifier)
+        }
+        return Drop(reason: .heldNotEmpty, heldCount: held.count)
+    }
+
     mutating func seedHeld(_ key: Key) {
         held.insert(key)
+        cancel(with: chordDrop(for: key))
+    }
+
+    mutating func cancel(with drop: Drop? = nil) {
+        if let candidate, let drop { pendingDrops[candidate] = drop }
         candidate = nil
     }
 
-    mutating func cancel() { candidate = nil }
-
     mutating func removeDevice(_ device: UInt64) {
-        held = held.filter { $0.device != device }
-        candidate = nil
+        _ = pruneHeld { $0.device != device }
+        cancel(with: Drop(reason: .notTargetDevice))
     }
 
     mutating func reset() {
         held.removeAll()
+        pendingDrops.removeAll()
+        completedDrop = nil
         candidate = nil
     }
 }
@@ -61,7 +119,7 @@ class KeyboardMonitor: ObservableObject {
     @Published var isEnabled: Bool = true {
         didSet {
             UserDefaults.standard.set(isEnabled, forKey: "isEnabled")
-            tapTracker.cancel()
+            tapTracker.cancel(with: .init(reason: .disabled))
         }
     }
 
@@ -82,10 +140,16 @@ class KeyboardMonitor: ObservableObject {
     // Sending the JIS Eisu/Kana keys needs Accessibility (event posting).
     @Published private(set) var hasPostEventAccess = false
 
+    private let logger = Logger(subsystem: "com.yuki.ei-kana", category: "monitor")
+    private(set) var lastHIDEvent: Date?
+    private(set) var lastDrop: CommandTapTracker.Drop?
+    var heldCount: Int { tapTracker.heldCount }
+
     private var hidManager: IOHIDManager?
     private var permissionTimer: Timer?
     private var targetDevices: Set<UInt64> = []
     private var knownDevices: [IOHIDDevice: UInt64] = [:]
+    private var devicesByID: [UInt64: IOHIDDevice] = [:]
     private var tapTracker = CommandTapTracker()
     private var wakeObserver: NSObjectProtocol?
     private var mouseMonitors: [Any] = []
@@ -134,6 +198,7 @@ class KeyboardMonitor: ObservableObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
+            self?.logger.info("Woke from sleep")
             // Do not carry a partial tap or held-key state across sleep.
             self?.stopHIDManager()
             self?.refreshInputMonitoring()
@@ -186,6 +251,7 @@ class KeyboardMonitor: ObservableObject {
         IOHIDManagerRegisterInputValueCallback(manager, { context, result, _, value in
             guard let context = context else { return }
             let monitor = Unmanaged<KeyboardMonitor>.fromOpaque(context).takeUnretainedValue()
+            monitor.lastHIDEvent = Date()
             guard result == kIOReturnSuccess else {
                 monitor.tapTracker.cancel()
                 return
@@ -197,16 +263,18 @@ class KeyboardMonitor: ObservableObject {
         // Never use kIOHIDOptionsTypeSeizeDevice: normal key delivery stays with macOS.
         let result = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         guard result == kIOReturnSuccess else {
+            logger.error("HID monitor open failed")
             stopHIDManager()
             monitoringStatus = "Keyboard monitor unavailable (\(result)); retrying…"
             return
         }
+        logger.info("HID monitor started")
         let mouseDowns: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         if let observer = NSEvent.addGlobalMonitorForEvents(matching: mouseDowns, handler: { [weak self] _ in
-            self?.tapTracker.cancel()
+            self?.tapTracker.cancel(with: .init(reason: .mouseButton))
         }) { mouseMonitors.append(observer) }
         if let observer = NSEvent.addLocalMonitorForEvents(matching: mouseDowns, handler: { [weak self] event in
-            self?.tapTracker.cancel()
+            self?.tapTracker.cancel(with: .init(reason: .mouseButton))
             return event
         }) { mouseMonitors.append(observer) }
         if let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> {
@@ -232,6 +300,8 @@ class KeyboardMonitor: ObservableObject {
         guard knownDevices[device] == nil else { return }
         guard let identifier = deviceID(device) else { return }
         knownDevices[device] = identifier
+        devicesByID[identifier] = device
+        logger.info("HID device added, count \(self.knownDevices.count, privacy: .public)")
         tapTracker.cancel()
         if isTargetDevice(device) { targetDevices.insert(identifier) }
         // Seed cached physical state, including keys already down when the app starts.
@@ -260,6 +330,8 @@ class KeyboardMonitor: ObservableObject {
             targetDevices.remove(identifier)
             tapTracker.removeDevice(identifier)
             knownDevices.removeValue(forKey: device)
+            devicesByID.removeValue(forKey: identifier)
+            logger.info("HID device removed, count \(self.knownDevices.count, privacy: .public)")
         } else {
             tapTracker.cancel()
         }
@@ -290,32 +362,87 @@ class KeyboardMonitor: ObservableObject {
         let pressed = IOHIDValueGetIntegerValue(value) != 0
         guard isTrackedKey(page: page, usage: usage) else {
             // Vendor-defined Fn / other controls may not have a standard keyboard usage.
-            if pressed { tapTracker.cancel() }
+            if pressed { tapTracker.cancel(with: .init(reason: .otherModifier)) }
             return
         }
         let key = CommandTapTracker.Key(device: identifier, page: page, usage: usage)
-        // Also reject Fn / modifiers already held before monitoring began. Command
-        // itself is excluded because this event's own physical press sets that flag.
-        let otherModifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskSecondaryFn]
-        let noOtherModifiers = CGEventSource.flagsState(.combinedSessionState).intersection(otherModifiers).isEmpty
-        let eligible = isEnabled && targetDevices.contains(identifier) && noOtherModifiers && NSEvent.pressedMouseButtons == 0
-        guard let command = tapTracker.update(key, pressed: pressed, eligible: eligible), eligible else { return }
+        var blockedBy: CommandTapTracker.DropReason?
+        if key.isCommand {
+            if pressed && tapTracker.heldCount > 0 {
+                // Preserve a duplicate Command press even if its current value cannot be read.
+                let pruned = tapTracker.pruneHeld { [self] held in
+                    held == key || isPhysicallyHeld(held)
+                }
+                if pruned > 0 { logger.info("Pruned stale held keys, count \(pruned, privacy: .public)") }
+            }
+            blockedBy = commandBlockReason(for: identifier)
+        }
+        let command = tapTracker.update(key, pressed: pressed, blockedBy: blockedBy)
+        if let drop = tapTracker.completedDrop { recordDrop(drop) }
+        guard let command else { return }
         // Keep the HID callback short; queued work must still be enabled and connected.
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isEnabled, self.targetDevices.contains(identifier) else { return }
+            guard let self else { return }
+            guard self.isEnabled else {
+                self.recordDrop(.init(reason: .disabled))
+                return
+            }
+            guard self.targetDevices.contains(identifier) else {
+                self.recordDrop(.init(reason: .notTargetDevice))
+                return
+            }
             if command == 0xe3 { self.switchToEnglish() } else { self.switchToJapanese() }
         }
     }
 
+    private func commandBlockReason(for identifier: UInt64) -> CommandTapTracker.DropReason? {
+        if !isEnabled { return .disabled }
+        if !targetDevices.contains(identifier) { return .notTargetDevice }
+        let otherModifiers: CGEventFlags = [.maskShift, .maskControl, .maskAlternate, .maskSecondaryFn]
+        if !CGEventSource.flagsState(.combinedSessionState).intersection(otherModifiers).isEmpty {
+            return .otherModifier
+        }
+        if NSEvent.pressedMouseButtons != 0 { return .mouseButton }
+        return nil
+    }
+
+    private func isPhysicallyHeld(_ key: CommandTapTracker.Key) -> Bool {
+        guard let device = devicesByID[key.device] else { return false }
+        let match = [kIOHIDElementUsagePageKey: key.page, kIOHIDElementUsageKey: key.usage]
+        guard let elements = IOHIDDeviceCopyMatchingElements(device, match as CFDictionary, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement] else {
+            return false
+        }
+        for element in elements where (1...4).contains(IOHIDElementGetType(element).rawValue) {
+            let held = withUnsafeTemporaryAllocation(of: Unmanaged<IOHIDValue>.self, capacity: 1) { buffer in
+                guard let pointer = buffer.baseAddress,
+                      IOHIDDeviceGetValue(device, element, pointer) == kIOReturnSuccess else { return true }
+                let value = pointer.pointee.takeUnretainedValue()
+                guard IOHIDValueGetLength(value) <= MemoryLayout<CFIndex>.size else { return true }
+                return IOHIDValueGetIntegerValue(value) != 0
+            }
+            if held { return true }
+        }
+        return false
+    }
+
+    private func recordDrop(_ drop: CommandTapTracker.Drop) {
+        lastDrop = drop
+        if drop.reason == .heldNotEmpty {
+            logger.info("Dropped Command tap: heldNotEmpty (\(drop.heldCount, privacy: .public))")
+        } else {
+            logger.info("Dropped Command tap: \(drop.reason.rawValue, privacy: .public)")
+        }
+    }
+
     private func switchToEnglish() {
-        switchToInputSource(englishInputSourceID)
+        switchToInputSource(englishInputSourceID, language: "English")
     }
 
     private func switchToJapanese() {
-        switchToInputSource(japaneseInputSourceID)
+        switchToInputSource(japaneseInputSourceID, language: "Japanese")
     }
 
-    private func switchToInputSource(_ targetID: String) {
+    private func switchToInputSource(_ targetID: String, language: String) {
         let conditions = [kTISPropertyInputSourceCategory: kTISCategoryKeyboardInputSource] as CFDictionary
         guard let sources = TISCreateInputSourceList(conditions, false)?.takeRetainedValue() as? [TISInputSource] else {
             return
@@ -348,8 +475,10 @@ class KeyboardMonitor: ObservableObject {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                         guard let self = self else { return }
                         let now = TISCopyCurrentKeyboardInputSource().takeRetainedValue()
-                        if self.inputSourceString(now, kTISPropertyInputSourceID) != identifier,
-                           TISSelectInputSource(source) == noErr, self.isCJKV(identifier) {
+                        let needsFallback = self.inputSourceString(now, kTISPropertyInputSourceID) != identifier
+                        self.logger.info("Posted \(language, privacy: .public) switch, 0.3s fallback ran \(needsFallback, privacy: .public)")
+                        guard needsFallback else { return }
+                        if TISSelectInputSource(source) == noErr, self.isCJKV(identifier) {
                             self.showTemporaryInputWindow()
                         }
                     }
@@ -358,8 +487,9 @@ class KeyboardMonitor: ObservableObject {
                 if inputSourceString(current, kTISPropertyInputSourceID) == identifier { return }
                 // Apply the workaround even within one IME (e.g. Google Alphanumeric -> Hiragana):
                 // Electron apps such as Slack miss that mode change too.
-                if TISSelectInputSource(source) == noErr && isCJKV(identifier) {
-                    showTemporaryInputWindow()
+                if TISSelectInputSource(source) == noErr {
+                    logger.info("Selected \(language, privacy: .public) input source, 0.3s fallback ran false")
+                    if isCJKV(identifier) { showTemporaryInputWindow() }
                 }
                 return
             }
@@ -516,6 +646,7 @@ class KeyboardMonitor: ObservableObject {
         for observer in mouseMonitors { NSEvent.removeMonitor(observer) }
         mouseMonitors.removeAll()
         if let manager = hidManager {
+            logger.info("HID monitor stopped")
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
             IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
@@ -525,6 +656,7 @@ class KeyboardMonitor: ObservableObject {
         hidManager = nil
         targetDevices.removeAll()
         knownDevices.removeAll()
+        devicesByID.removeAll()
         tapTracker.reset()
     }
 

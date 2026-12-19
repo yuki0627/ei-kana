@@ -11,6 +11,11 @@ struct MenuBarView: View {
             Text(monitor.monitoringStatus)
                 .font(.caption)
                 .foregroundColor(monitor.hasInputMonitoringAccess ? .secondary : .orange)
+            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                Text(diagnostics)
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+            }
             if !monitor.hasInputMonitoringAccess {
                 Button("Allow Input Monitoring…") {
                     monitor.requestInputMonitoringPermission()
@@ -82,6 +87,15 @@ struct MenuBarView: View {
         .onAppear {
             inputSources = monitor.getSelectableInputSources()
         }
+    }
+
+    private var diagnostics: String {
+        let time = monitor.lastHIDEvent?.formatted(date: .omitted, time: .standard) ?? "—"
+        var status = "Held \(monitor.heldCount) · Last HID \(time)"
+        if let drop = monitor.lastDrop {
+            status += " · Last drop \(drop.reason.rawValue)"
+        }
+        return status
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {

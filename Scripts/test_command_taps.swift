@@ -64,6 +64,32 @@ struct CommandTapTests {
         _ = state.update(internalLetter, pressed: false, eligible: false)
         _ = state.update(right, pressed: true, eligible: true)
         check(state.update(right, pressed: false, eligible: true) == right.usage, "recovers after chord/startup state")
+        var missedRelease = CommandTapTracker()
+        _ = missedRelease.update(letter, pressed: true, eligible: true)
+        _ = missedRelease.update(left, pressed: true, eligible: true)
+        check(missedRelease.update(left, pressed: false, eligible: true) == nil, "missed release initially blocks tap")
+        check(missedRelease.completedDrop?.reason == .heldNotEmpty, "blocked tap records held-key reason")
+        check(missedRelease.completedDrop?.heldCount == 1, "blocked tap records held-key count")
+        check(missedRelease.pruneHeld { _ in false } == 1, "prune removes released key")
+        check(missedRelease.heldCount == 0, "no stale held key remains")
+        _ = missedRelease.update(left, pressed: true, eligible: true)
+        check(missedRelease.update(left, pressed: false, eligible: true) == left.usage, "tap recovers after pruning")
+
+        state.seedHeld(internalLetter)
+        state.seedHeld(letter)
+        check(state.pruneHeld { $0 == internalLetter } == 1, "only released key pruned")
+        check(state.heldCount == 1, "physical key retained across keyboards")
+        _ = state.update(right, pressed: true, eligible: true)
+        check(state.update(right, pressed: false, eligible: true) == nil, "physical key still blocks tap")
+        _ = state.update(internalLetter, pressed: false, eligible: true)
+
+        _ = state.update(left, pressed: true, eligible: true)
+        state.cancel(with: .init(reason: .mouseButton))
+        check(state.update(left, pressed: false, eligible: true) == nil, "mouse down cancels tap after button is released")
+        check(state.completedDrop?.reason == .mouseButton, "mouse drop reason survives until Command release")
+        _ = state.update(left, pressed: false, eligible: true)
+        check(state.completedDrop == nil, "duplicate release does not repeat drop")
+
         print("Passed \(passed) Command-tap regression assertions")
     }
 }
