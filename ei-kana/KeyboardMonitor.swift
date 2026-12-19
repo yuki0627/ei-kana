@@ -198,7 +198,7 @@ class KeyboardMonitor: ObservableObject {
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            self?.logger.info("Woke from sleep")
+            self?.logger.notice("Woke from sleep")
             // Do not carry a partial tap or held-key state across sleep.
             self?.stopHIDManager()
             self?.refreshInputMonitoring()
@@ -268,7 +268,7 @@ class KeyboardMonitor: ObservableObject {
             monitoringStatus = "Keyboard monitor unavailable (\(result)); retrying…"
             return
         }
-        logger.info("HID monitor started")
+        logger.notice("HID monitor started")
         let mouseDowns: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         if let observer = NSEvent.addGlobalMonitorForEvents(matching: mouseDowns, handler: { [weak self] _ in
             self?.tapTracker.cancel(with: .init(reason: .mouseButton))
@@ -301,7 +301,7 @@ class KeyboardMonitor: ObservableObject {
         guard let identifier = deviceID(device) else { return }
         knownDevices[device] = identifier
         devicesByID[identifier] = device
-        logger.info("HID device added, count \(self.knownDevices.count, privacy: .public)")
+        logger.notice("HID device added, count \(self.knownDevices.count, privacy: .public)")
         tapTracker.cancel()
         if isTargetDevice(device) { targetDevices.insert(identifier) }
         // Seed cached physical state, including keys already down when the app starts.
@@ -331,7 +331,7 @@ class KeyboardMonitor: ObservableObject {
             tapTracker.removeDevice(identifier)
             knownDevices.removeValue(forKey: device)
             devicesByID.removeValue(forKey: identifier)
-            logger.info("HID device removed, count \(self.knownDevices.count, privacy: .public)")
+            logger.notice("HID device removed, count \(self.knownDevices.count, privacy: .public)")
         } else {
             tapTracker.cancel()
         }
@@ -373,7 +373,7 @@ class KeyboardMonitor: ObservableObject {
                 let pruned = tapTracker.pruneHeld { [self] held in
                     held == key || isPhysicallyHeld(held)
                 }
-                if pruned > 0 { logger.info("Pruned stale held keys, count \(pruned, privacy: .public)") }
+                if pruned > 0 { logger.notice("Pruned stale held keys, count \(pruned, privacy: .public)") }
             }
             blockedBy = commandBlockReason(for: identifier)
         }
@@ -428,9 +428,9 @@ class KeyboardMonitor: ObservableObject {
     private func recordDrop(_ drop: CommandTapTracker.Drop) {
         lastDrop = drop
         if drop.reason == .heldNotEmpty {
-            logger.info("Dropped Command tap: heldNotEmpty (\(drop.heldCount, privacy: .public))")
+            logger.notice("Dropped Command tap: heldNotEmpty (\(drop.heldCount, privacy: .public))")
         } else {
-            logger.info("Dropped Command tap: \(drop.reason.rawValue, privacy: .public)")
+            logger.notice("Dropped Command tap: \(drop.reason.rawValue, privacy: .public)")
         }
     }
 
@@ -646,7 +646,7 @@ class KeyboardMonitor: ObservableObject {
         for observer in mouseMonitors { NSEvent.removeMonitor(observer) }
         mouseMonitors.removeAll()
         if let manager = hidManager {
-            logger.info("HID monitor stopped")
+            logger.notice("HID monitor stopped")
             IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
             IOHIDManagerRegisterInputValueCallback(manager, nil, nil)
             IOHIDManagerRegisterDeviceMatchingCallback(manager, nil, nil)
